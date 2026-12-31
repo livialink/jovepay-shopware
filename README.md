@@ -43,7 +43,7 @@ IPN is the source of truth for final payment status. Browser return alone does n
 
 ### Option A — Admin upload (recommended)
 
-1. Download the release ZIP (`jovepay-shopware.zip` / `jovepay-shopware-1.0.0.zip`).
+1. Download the release ZIP (`jovepay-shopware.zip` / `jovepay-shopware-1.0.1.zip`).
 2. In the Shopware Administration go to **Extensions → My extensions**.
 3. Click **Upload extension** and select the ZIP.
 4. **Install**, then **Activate** **JOVEpay Crypto Payments**.

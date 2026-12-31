@@ -7,6 +7,7 @@ use Shopware\Core\Checkout\Order\Aggregate\OrderTransaction\OrderTransactionStat
 use Shopware\Core\Framework\Context;
 use Shopware\Core\Framework\DataAbstractionLayer\Search\Criteria;
 use Shopware\Core\System\SalesChannel\SalesChannelContext;
+use Shopware\Core\System\SystemConfig\SystemConfigService;
 use Shopware\Storefront\Controller\StorefrontController;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\RedirectResponse;
@@ -34,17 +35,22 @@ class CallbackController extends StorefrontController
     /** @var OrderTransactionStateHandler */
     private $transactionStateHandler;
 
+    /** @var SystemConfigService */
+    private $systemConfigService;
+
     /**
      * @param object $orderTransactionRepository
      */
     public function __construct(
         PaymentLogger $logger,
         $orderTransactionRepository,
-        OrderTransactionStateHandler $transactionStateHandler
+        OrderTransactionStateHandler $transactionStateHandler,
+        SystemConfigService $systemConfigService
     ) {
         $this->logger = $logger;
         $this->orderTransactionRepository = $orderTransactionRepository;
         $this->transactionStateHandler = $transactionStateHandler;
+        $this->systemConfigService = $systemConfigService;
     }
 
     public function error(Request $request, SalesChannelContext $context): Response
@@ -86,13 +92,6 @@ class CallbackController extends StorefrontController
             // payment finalize so the payment handler runs and the customer reaches the finish page.
             if (!empty($payload['_sw_payment_token'])) {
                 return $this->redirectToShopwarePaymentFinalize((string) $payload['_sw_payment_token']);
-            }
-
-            if (
-                isset($payload['_sw_order'], $payload['paymentStatus'], $payload['purchase_id'])
-                && \in_array($payload['paymentStatus'], ['finished', 'confirmed', 'sending'], true)
-            ) {
-                return $this->finalizeTransactionInternal($request, $context, false);
             }
 
             if (!empty($payload['_sw_order'])) {
@@ -153,9 +152,151 @@ class CallbackController extends StorefrontController
         }
     }
 
+    /**
+     * JOVEpay IPN. The only place that changes a payment state, and only for a
+     * signed request that matches the order.
+     */
     public function finalizeTransaction(Request $request, SalesChannelContext $salesChannelContext): Response
     {
-        return $this->finalizeTransactionInternal($request, $salesChannelContext, true);
+        $this->logger->logRequest('JOVEpay IPN received', $request);
+
+        if (!$this->isSignatureValid($request)) {
+            return new JsonResponse(['error' => 'Invalid signature'], Response::HTTP_FORBIDDEN);
+        }
+
+        $data = json_decode($request->getContent(), true);
+        $orderTransactionId = $request->query->get('_sw_order', '');
+        if (!\is_array($data) || !\is_string($data['paymentStatus'] ?? null) || !\is_string($orderTransactionId) || $orderTransactionId === '') {
+            $this->logger->error('JOVEpay IPN refused: invalid payload');
+
+            return new JsonResponse(['error' => 'Invalid payload'], Response::HTTP_BAD_REQUEST);
+        }
+
+        try {
+            $context = $salesChannelContext->getContext();
+            $criteria = (new Criteria([$orderTransactionId]))
+                ->addAssociation('stateMachineState')
+                ->addAssociation('order.currency');
+            $transaction = $this->orderTransactionRepository->search($criteria, $context)->first();
+
+            if ($transaction === null || $transaction->getOrder() === null) {
+                $this->logger->error('JOVEpay IPN order transaction not found', ['_sw_order' => $orderTransactionId]);
+
+                return new JsonResponse(['error' => 'Order not found'], Response::HTTP_NOT_FOUND);
+            }
+
+            $mismatch = $this->getPaymentMismatch($data, $transaction->getOrder());
+            if ($mismatch !== null) {
+                $this->logger->error('JOVEpay IPN refused: ' . $mismatch, ['_sw_order' => $orderTransactionId]);
+
+                return new JsonResponse(['error' => 'Payment does not match order'], Response::HTTP_BAD_REQUEST);
+            }
+
+            $state = $transaction->getStateMachineState();
+            $this->applyPaymentStatus(
+                $orderTransactionId,
+                $data['paymentStatus'],
+                $state !== null ? $state->getTechnicalName() : 'in_progress',
+                $context
+            );
+        } catch (\Throwable $e) {
+            // Not acknowledged, so that JOVEpay retries.
+            $this->logger->error('JOVEpay IPN processing failed', [
+                '_sw_order' => $orderTransactionId,
+                'exception' => $e->getMessage(),
+            ]);
+
+            return new JsonResponse(['error' => 'Processing failed'], Response::HTTP_INTERNAL_SERVER_ERROR);
+        }
+
+        return new JsonResponse(['status' => 'ok']);
+    }
+
+    private function isSignatureValid(Request $request): bool
+    {
+        // An empty key would let anyone compute a valid signature.
+        $secret = trim((string) $this->systemConfigService->get('JovepayPlugin.config.IPNSecret'));
+        if ($secret === '') {
+            $this->logger->error('JOVEpay IPN refused: IPN secret is not configured');
+
+            return false;
+        }
+
+        $signature = trim((string) $request->headers->get('x-jovepay-sig', ''));
+        if ($signature === '' || !hash_equals(hash_hmac('sha256', $request->getContent(), $secret), $signature)) {
+            $this->logger->error('JOVEpay IPN refused: missing or invalid signature');
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * The signature proves who sent the IPN, not that the payment matches the
+     * order: checkout parameters, including the callback URL holding _sw_order,
+     * pass through the customer's browser.
+     *
+     * @param array<string, mixed> $data
+     * @param object $order
+     */
+    private function getPaymentMismatch(array $data, $order): ?string
+    {
+        // Sent as "<sales channel name>_<order number>".
+        $suffix = '_' . $order->getOrderNumber();
+        $orderId = \is_scalar($data['orderId'] ?? null) ? (string) $data['orderId'] : '';
+        if (substr($orderId, -\strlen($suffix)) !== $suffix) {
+            return 'order number does not match';
+        }
+
+        if (filter_var($data['isTestnet'] ?? false, FILTER_VALIDATE_BOOLEAN)
+            && !$this->systemConfigService->get('JovepayPlugin.config.isTestnet')
+        ) {
+            return 'testnet payment, but the plugin is live';
+        }
+
+        $currency = $order->getCurrency();
+        $paidCurrency = \is_string($data['priceCurrency'] ?? null) ? strtoupper($data['priceCurrency']) : '';
+        if ($currency === null || $paidCurrency !== strtoupper((string) $currency->getIsoCode())) {
+            return 'currency does not match';
+        }
+
+        $amount = is_numeric($data['priceAmount'] ?? null) ? (float) $data['priceAmount'] : 0.0;
+        $total = (float) $order->getAmountTotal();
+        // The pay page rounds to two decimals, so allow half a cent, up to 1% of the total.
+        if ($amount + min(0.0051, $total * 0.01) < $total) {
+            return 'amount is less than the order total';
+        }
+
+        return null;
+    }
+
+    private function applyPaymentStatus(
+        string $orderTransactionId,
+        string $paymentStatus,
+        string $currentState,
+        Context $context
+    ): void {
+        $isOpen = \in_array($currentState, ['open', 'in_progress', 'unconfirmed', 'paid_partially', 'failed'], true);
+
+        if ($paymentStatus === 'finished' && $isOpen) {
+            if ($currentState === 'failed') {
+                $this->transactionStateHandler->reopen($orderTransactionId, $context);
+            }
+            $this->transactionStateHandler->paid($orderTransactionId, $context);
+        } elseif ($paymentStatus === 'partially_paid' && \in_array($currentState, ['open', 'in_progress', 'unconfirmed'], true)) {
+            $this->markPaidPartially($orderTransactionId, $context);
+        } elseif (\in_array($paymentStatus, ['failed', 'expired'], true) && $isOpen && $currentState !== 'failed') {
+            $this->transactionStateHandler->fail($orderTransactionId, $context);
+        } else {
+            // Includes "confirmed" and "sending": JOVEpay sends "confirmed" before it
+            // checks that the full amount was received, so only "finished" is paid.
+            $this->logger->info('JOVEpay IPN acknowledged without a state change', [
+                '_sw_order' => $orderTransactionId,
+                'currentState' => $currentState,
+                'paymentStatus' => $paymentStatus,
+            ]);
+        }
     }
 
     private function redirectToShopwarePaymentFinalize(string $paymentToken): Response
@@ -203,147 +344,6 @@ class CallbackController extends StorefrontController
         }
 
         return array_replace($defaults, $request->request->all(), $request->query->all(), $json);
-    }
-
-    private function emptyFinalizeResponse(bool $isRest, array $viewData = []): Response
-    {
-        if ($isRest) {
-            return new JsonResponse(null, Response::HTTP_NO_CONTENT);
-        }
-
-        return $this->renderStorefront(
-            '@JovepayPlugin/callback/index.html.twig',
-            array_replace([
-                'message' => '',
-                'redirectURL' => '/',
-                'csrf_protected' => false,
-                'paymentStatus' => 'in_progress',
-                '_sw_order' => '',
-            ], $viewData)
-        );
-    }
-
-    private function finalizeSuccessResponse(
-        bool $isRest,
-        string $transactionId,
-        string $paymentState,
-        string $orderId
-    ): Response {
-        if ($isRest) {
-            return new JsonResponse(['_sw_order' => $transactionId, 'payment_status' => $paymentState]);
-        }
-
-        return $this->forwardToRoute('frontend.checkout.finish.page', ['orderId' => $orderId]);
-    }
-
-    private function finalizeTransactionInternal(
-        Request $request,
-        SalesChannelContext $salesChannelContext,
-        bool $isRest
-    ): Response {
-        $this->logger->logRequest('JOVEpay IPN/callback received', $request);
-
-        try {
-            $response = $this->mergeRequestPayload($request);
-
-            if (!isset($response['_sw_order']) || $response['_sw_order'] === '') {
-                $this->logger->error('JOVEpay IPN missing _sw_order', $response);
-
-                return $this->emptyFinalizeResponse($isRest, $response);
-            }
-
-            // IPN is authoritative: never invent a status. Without paymentStatus, acknowledge and wait.
-            if (!isset($response['paymentStatus']) || $response['paymentStatus'] === '') {
-                $this->logger->error('JOVEpay IPN missing paymentStatus', $response);
-
-                return $this->emptyFinalizeResponse($isRest, $response);
-            }
-
-            $paymentState = (string) $response['paymentStatus'];
-            $context = $salesChannelContext->getContext();
-            $orderTransactionId = (string) $response['_sw_order'];
-            $criteria = (new Criteria([$orderTransactionId]))->addAssociation('stateMachineState');
-            $transactionResult = $this->orderTransactionRepository->search($criteria, $context);
-
-            if ($transactionResult->getTotal() === 0) {
-                $this->logger->error('JOVEpay IPN order transaction not found', ['_sw_order' => $orderTransactionId]);
-
-                return $this->emptyFinalizeResponse($isRest, $response);
-            }
-
-            $transaction = $transactionResult->first();
-            $state = $transaction->getStateMachineState();
-            $currentStatus = $state !== null ? $state->getTechnicalName() : 'in_progress';
-            $orderId = (string) $transaction->getOrderId();
-
-            // Idempotent success: already paid and IPN confirms success.
-            if ($currentStatus === 'paid') {
-                if (\in_array($paymentState, ['finished', 'confirmed', 'sending', 'paid'], true)) {
-                    return $this->finalizeSuccessResponse($isRest, $orderTransactionId, $currentStatus, $orderId);
-                }
-
-                $this->logger->info('JOVEpay IPN received after paid; applying late status', [
-                    '_sw_order' => $orderTransactionId,
-                    'currentStatus' => $currentStatus,
-                    'paymentStatus' => $paymentState,
-                ]);
-            }
-
-            if (\in_array($currentStatus, ['in_progress', 'process', 'open', 'unconfirmed', 'paid'], true)) {
-                if (\in_array($paymentState, ['finished', 'confirmed', 'sending'], true)) {
-                    if ($currentStatus !== 'paid') {
-                        try {
-                            $this->transactionStateHandler->paid($orderTransactionId, $context);
-                        } catch (\Throwable $e) {
-                            $this->logger->error('JOVEpay IPN paid transition failed', [
-                                '_sw_order' => $orderTransactionId,
-                                'exception' => $e->getMessage(),
-                            ]);
-                        }
-                    }
-
-                    return $this->finalizeSuccessResponse($isRest, $orderTransactionId, $paymentState, $orderId);
-                }
-
-                if ($paymentState === 'partially_paid') {
-                    try {
-                        $this->markPaidPartially($orderTransactionId, $context);
-                    } catch (\Throwable $e) {
-                        $this->logger->error('JOVEpay IPN partially paid transition failed', [
-                            '_sw_order' => $orderTransactionId,
-                            'exception' => $e->getMessage(),
-                        ]);
-                    }
-
-                    return $this->finalizeSuccessResponse($isRest, $orderTransactionId, $paymentState, $orderId);
-                }
-
-                if (\in_array($paymentState, ['failed', 'refunded', 'expired', 'cancelled'], true)) {
-                    try {
-                        $this->transactionStateHandler->fail($orderTransactionId, $context);
-                    } catch (\Throwable $e) {
-                        $this->logger->error('JOVEpay IPN fail transition failed', [
-                            '_sw_order' => $orderTransactionId,
-                            'exception' => $e->getMessage(),
-                        ]);
-                    }
-
-                    return $this->finalizeSuccessResponse($isRest, $orderTransactionId, $paymentState, $orderId);
-                }
-            }
-
-            $this->logger->error('JOVEpay IPN could not apply status', [
-                '_sw_order' => $orderTransactionId,
-                'currentStatus' => $currentStatus,
-                'paymentStatus' => $paymentState,
-            ]);
-
-            return $this->emptyFinalizeResponse($isRest, array_replace($response, ['paymentStatus' => $currentStatus]));
-        } catch (\Throwable $e) {
-            $this->logger->error('JOVEpay IPN processing failed', ['exception' => $e->getMessage()]);
-
-            return $this->emptyFinalizeResponse($isRest);
-        }
     }
 
     private function markPaidPartially(string $orderTransactionId, Context $context): void

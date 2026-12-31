@@ -172,7 +172,8 @@ trait JovepayPaymentTrait
                 ? (string) $orderCustomer->getEmail()
                 : '',
             'orderDescription' => $orderTransactionId,
-            'priceAmount' => round($orderEntity->getAmountTotal(), 6),
+            // Two decimals, as on the pay page, so that the API can rebuild the signed text.
+            'priceAmount' => number_format($orderEntity->getAmountTotal(), 2, '.', ''),
             'products' => $transmitProductData
                 ? $this->getProductsArray($orderEntity->getLineItems() ?? [], (string) $orderEntity->getOrderNumber())
                 : [],
@@ -244,27 +245,47 @@ trait JovepayPaymentTrait
         $parameters['token'] = $this->createPaymentToken($parameters);
         $parameters['apiKey'] = $apiKey;
         $parameters['plugin_version'] = $version;
+        $parameters['sig'] = $this->signCheckoutParameters($parameters);
 
         $theme = $this->systemConfigService->get('JovepayPlugin.config.isDark') ? 'dark' : 'light';
 
         return $apiUrl . '?params=' . urlencode(base64_encode(json_encode($parameters))) . '&theme=' . $theme;
     }
 
-    public function validatePayment($paymentResponse): bool
+    /**
+     * Signs the checkout parameters, so that a change made in the customer's
+     * browser can be detected: HMAC-SHA256, keyed with the IPN secret, of
+     * dataSource|apiKey|isTestnet|orderId|priceCurrency|priceAmount exactly as sent.
+     * isTestnet is written as "true" or "false".
+     *
+     * @param array<string, mixed> $params
+     */
+    private function signCheckoutParameters(array $params): string
     {
-        return true;
+        return hash_hmac('sha256', implode('|', [
+            $params['dataSource'],
+            trim((string) $params['apiKey']),
+            $params['isTestnet'] ? 'true' : 'false',
+            $params['orderId'],
+            $params['priceCurrency'],
+            $params['priceAmount'],
+        ]), trim((string) $this->systemConfigService->get('JovepayPlugin.config.IPNSecret')));
     }
 
-    public function validateApiKey(): bool
+    /**
+     * Without the IPN secret, payment notifications cannot be authenticated.
+     */
+    public function isConfigured(): bool
     {
-        return (bool) $this->systemConfigService->get('JovepayPlugin.config.apiKey');
+        return trim((string) $this->systemConfigService->get('JovepayPlugin.config.apiKey')) !== ''
+            && trim((string) $this->systemConfigService->get('JovepayPlugin.config.IPNSecret')) !== '';
     }
 
     private function createGatewayRedirect(array $paymentData, string $orderTransactionId, Context $context): RedirectResponse
     {
-        if (!$this->validateApiKey()) {
-            $this->logger->error('JOVEpay API key is not configured');
-            $errorMsg = 'Payment could not be started. The merchant API key is not configured.';
+        if (!$this->isConfigured()) {
+            $this->logger->error('JOVEpay API key or IPN secret is not configured');
+            $errorMsg = 'Payment could not be started. The payment method is not fully configured.';
             $route = $this->router->generate(
                 'frontend.checkout.jovepay.error',
                 ['message' => $errorMsg],
@@ -317,108 +338,6 @@ trait JovepayPaymentTrait
         return new \RuntimeException($message, 0, $previous);
     }
 
-    private function isJson(string $string): bool
-    {
-        json_decode($string);
-
-        return json_last_error() === JSON_ERROR_NONE;
-    }
-
-    private function getRequestParams(Request $request): array
-    {
-        return array_replace($request->request->all(), $request->query->all());
-    }
-
-    private function getRequestContent(Request $request): string
-    {
-        return $request->getContent();
-    }
-
-    /**
-     * Apply a gateway payment status to the Shopware order transaction.
-     *
-     * @param bool $statusRequired When true (IPN), missing paymentStatus is ignored and logged.
-     *                             When false (browser return via Shopware finalize), missing status
-     *                             leaves the transaction in progress — JOVEpay IPN is authoritative.
-     */
-    private function applyPaymentState(
-        string $orderTransactionId,
-        array $response,
-        Context $context,
-        bool $statusRequired = false
-    ): void {
-        if (!isset($response['paymentStatus']) || $response['paymentStatus'] === '') {
-            if ($statusRequired) {
-                $this->logger->error('JOVEpay status update missing paymentStatus', [
-                    'orderTransactionId' => $orderTransactionId,
-                    'payload' => $response,
-                ]);
-            } else {
-                $this->logger->info('JOVEpay browser return without paymentStatus; awaiting IPN', [
-                    'orderTransactionId' => $orderTransactionId,
-                ]);
-            }
-
-            return;
-        }
-
-        $paymentState = (string) $response['paymentStatus'];
-
-        if ($paymentState === 'finished' || $paymentState === 'confirmed' || $paymentState === 'sending') {
-            if ($this->validatePayment($response['paymentStatus'])) {
-                try {
-                    $this->transactionStateHandler->paid($orderTransactionId, $context);
-                    $this->logger->info('JOVEpay marked transaction paid', [
-                        'orderTransactionId' => $orderTransactionId,
-                        'paymentStatus' => $paymentState,
-                    ]);
-                } catch (\Throwable $e) {
-                    $this->logger->error('JOVEpay failed to mark transaction paid', [
-                        'orderTransactionId' => $orderTransactionId,
-                        'exception' => $e->getMessage(),
-                    ]);
-                }
-            }
-        } elseif ($paymentState === 'partially_paid') {
-            try {
-                $this->markPaidPartially($orderTransactionId, $context);
-                $this->logger->info('JOVEpay marked transaction partially paid', [
-                    'orderTransactionId' => $orderTransactionId,
-                ]);
-            } catch (\Throwable $e) {
-                $this->logger->error('JOVEpay failed to mark transaction partially paid', [
-                    'orderTransactionId' => $orderTransactionId,
-                    'exception' => $e->getMessage(),
-                ]);
-            }
-        } elseif ($paymentState === 'failed' || $paymentState === 'refunded' || $paymentState === 'expired' || $paymentState === 'cancelled') {
-            try {
-                $this->transactionStateHandler->fail($orderTransactionId, $context);
-                $this->logger->info('JOVEpay marked transaction failed', [
-                    'orderTransactionId' => $orderTransactionId,
-                    'paymentStatus' => $paymentState,
-                ]);
-            } catch (\Throwable $e) {
-                $this->logger->error('JOVEpay failed to mark transaction failed', [
-                    'orderTransactionId' => $orderTransactionId,
-                    'exception' => $e->getMessage(),
-                ]);
-            }
-        } else {
-            $this->logger->error('JOVEpay received unknown paymentStatus', [
-                'orderTransactionId' => $orderTransactionId,
-                'paymentStatus' => $paymentState,
-            ]);
-        }
-    }
-
-    private function markPaidPartially(string $orderTransactionId, Context $context): void
-    {
-        $methods = \get_class_methods($this->transactionStateHandler) ?: [];
-        $method = \in_array('paidPartially', $methods, true) ? 'paidPartially' : 'payPartially';
-        $this->transactionStateHandler->{$method}($orderTransactionId, $context);
-    }
-
     public function isValidToken(string $response_token, string $token): bool
     {
         return hash_equals($token, $response_token);
@@ -426,6 +345,6 @@ trait JovepayPaymentTrait
 
     private function getPluginVersion(): string
     {
-        return '1.0.0';
+        return '1.0.1';
     }
 }

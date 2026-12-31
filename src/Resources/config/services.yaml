@@ -30,6 +30,7 @@ services:
             - '@JovepayPlugin\Util\PaymentLogger'
             - '@order_transaction.repository'
             - '@Shopware\Core\Checkout\Order\Aggregate\OrderTransaction\OrderTransactionStateHandler'
+            - '@Shopware\Core\System\SystemConfig\SystemConfigService'
         calls:
             - [setContainer, ['@service_container']]
         tags:

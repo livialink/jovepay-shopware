@@ -86,13 +86,10 @@ class JovepayAbstractHandler extends AbstractPaymentHandler
         PaymentTransactionStruct $transaction,
         Context $context
     ): void {
-        $requestParams = $this->getRequestParams($request);
-        $requestContent = $this->getRequestContent($request);
-        $requestContent = $this->isJson($requestContent) ? json_decode($requestContent, true) : [];
-        $response = array_replace($requestParams, \is_array($requestContent) ? $requestContent : []);
-
-        // Browser return only: apply status if the gateway included it. Otherwise keep
-        // in_progress and let the JOVEpay IPN (/checkout/jovepay/callback) set the final state.
-        $this->applyPaymentState($transaction->getOrderTransactionId(), $response, $context, false);
+        // Browser return. Its parameters are controlled by the customer, so they never
+        // change the payment state: only the signed IPN does.
+        $this->logger->info('JOVEpay browser return; awaiting IPN', [
+            'orderTransactionId' => $transaction->getOrderTransactionId(),
+        ]);
     }
 }

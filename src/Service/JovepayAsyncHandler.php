@@ -78,17 +78,10 @@ class JovepayAsyncHandler implements AsynchronousPaymentHandlerInterface
         Request $request,
         SalesChannelContext $salesChannelContext
     ): void {
-        $requestParams = $this->getRequestParams($request);
-        $requestContent = $this->getRequestContent($request);
-        $requestContent = $this->isJson($requestContent) ? json_decode($requestContent, true) : [];
-        $response = array_replace($requestParams, \is_array($requestContent) ? $requestContent : []);
-
-        // Browser return only: apply status if present; otherwise await JOVEpay IPN.
-        $this->applyPaymentState(
-            $transaction->getOrderTransaction()->getId(),
-            $response,
-            $salesChannelContext->getContext(),
-            false
-        );
+        // Browser return. Its parameters are controlled by the customer, so they never
+        // change the payment state: only the signed IPN does.
+        $this->logger->info('JOVEpay browser return; awaiting IPN', [
+            'orderTransactionId' => $transaction->getOrderTransaction()->getId(),
+        ]);
     }
 }

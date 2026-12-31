@@ -1,7 +1,7 @@
 {
   "name": "jovepay/jovepay-shopware",
   "description": "Accept crypto payments across 13 blockchain networks and settle instantly to your wallet.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "shopware-platform-plugin",
   "license": "MIT",
   "authors": [
